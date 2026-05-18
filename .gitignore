@@ -1,3 +1,8 @@
+# Custom ignores for my Audiobook project
+audiobook/
+*.pdf
+.vscode/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
