@@ -221,4 +221,4 @@ MIT License
 ## Author
 
 Developed by Zahra Mohamadi
-PhD Student in Conservation — Digital Toolkits for Sustainable Heritage Management
+PhD Student in Conservation
