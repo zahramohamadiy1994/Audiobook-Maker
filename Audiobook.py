@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
@@ -16,6 +17,10 @@ import fitz
 
 
 VOICES = {
+    "Ava - natural US female": "en-US-AvaMultilingualNeural",
+    "Emma - natural US female": "en-US-EmmaMultilingualNeural",
+    "Andrew - natural US male": "en-US-AndrewMultilingualNeural",
+    "Brian - natural US male": "en-US-BrianMultilingualNeural",
     "Jenny - natural US female": "en-US-JennyNeural",
     "Aria - expressive US female": "en-US-AriaNeural",
     "Guy - warm US male": "en-US-GuyNeural",
@@ -24,18 +29,22 @@ VOICES = {
     "Ryan - clear British male": "en-GB-RyanNeural",
 }
 
-DEFAULT_VOICE = "Jenny - natural US female"
-MAX_CHARS_PER_CHUNK = 2600
+DEFAULT_VOICE = "Ava - natural US female"
+MAX_CHARS_PER_CHUNK = 1400
 CHECKPOINT_NAME = "audiobook_checkpoint.json"
 TEXT_CACHE_NAME = "extracted_text_cache.json"
 MIN_AUDIO_SIZE = 1000
-PAUSE_BETWEEN_CHUNKS_SECONDS = 0.2
+PAUSE_BETWEEN_CHUNKS_SECONDS = 0.35
+COOLDOWN_EVERY_CHUNKS = 20
+COOLDOWN_SECONDS = 12
 OCR_DPI = 200
 OCR_LANGUAGE = "eng"
 MIN_USEFUL_PAGE_CHARS = 80
-TEXT_EXTRACTION_VERSION = 3
+TEXT_EXTRACTION_VERSION = 4
 MAX_DEFAULT_OUTPUT_STEM = 70
 MAX_ARTIFACT_STEM = 48
+MAX_RETRY_CHARS = 650
+MIN_NARRATION_CHARS = 10
 
 
 def safe_filename_stem(stem: str, max_length: int) -> str:
@@ -118,10 +127,24 @@ def save_text_cache(cache_file: Path, pdf_path: Path, text: str) -> None:
     )
 
 
-def clean_pdf_text(text: str, remove_end_matter: bool = True) -> str:
+def clean_pdf_text(
+    text: str,
+    remove_end_matter: bool = True,
+    preserve_paragraphs: bool = False,
+) -> str:
     text = text.replace("\u00ad", "")
-    text = re.sub(r"(?<=\w)-\s+(?=\w)", "", text)
-    text = re.sub(r"\s+", " ", text)
+
+    if preserve_paragraphs:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n[ \t]+", "\n", text)
+        text = re.sub(r"(?<=\w)-\n(?=\w)", "", text)
+        text = re.sub(r"\n{2,}", "\n\n", text)
+        text = re.sub(r"(?<!\n)\n(?!\n)", " ", text)
+        text = re.sub(r"[ \t]+", " ", text)
+    else:
+        text = re.sub(r"(?<=\w)-\s+(?=\w)", "", text)
+        text = re.sub(r"\s+", " ", text)
 
     if remove_end_matter:
         stop_markers = [
@@ -140,9 +163,24 @@ def clean_pdf_text(text: str, remove_end_matter: bool = True) -> str:
     text = re.sub(r"\bdoi:\s*\S+", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"\([^)]{0,120}\b\d{4}[a-z]?[^)]{0,120}\)", " ", text)
     text = re.sub(r"\[[0-9,\-\s]{1,40}\]", " ", text)
-    text = re.sub(r"\s+", " ", text)
+
+    if preserve_paragraphs:
+        paragraphs = [re.sub(r"\s+", " ", paragraph).strip() for paragraph in text.split("\n\n")]
+        text = "\n\n".join(paragraph for paragraph in paragraphs if paragraph)
+    else:
+        text = re.sub(r"\s+", " ", text)
 
     return text.strip()
+
+
+def prepare_text_for_narration(text: str) -> str:
+    text = clean_pdf_text(text, remove_end_matter=True, preserve_paragraphs=True)
+    text = re.sub(r"\b(?:fig|figure|table)\.?\s+\d+[a-z]?\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bpage\s+\d+\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"([,;:])(?=\S)", r"\1 ", text)
+    text = re.sub(r"([.!?])(?=[A-Z])", r"\1 ", text)
+    return clean_pdf_text(text, remove_end_matter=False, preserve_paragraphs=True)
 
 
 def is_missing_tesseract_error(error: Exception) -> bool:
@@ -191,7 +229,7 @@ def extract_pdf_text(
                 status_callback(f"Reading page {page_number}/{total_pages}...")
 
             raw_text = extract_embedded_page_text(page)
-            cleaned = clean_pdf_text(raw_text, remove_end_matter=False)
+            cleaned = clean_pdf_text(raw_text, remove_end_matter=False, preserve_paragraphs=True)
 
             if useful_text_length(cleaned) < MIN_USEFUL_PAGE_CHARS and page.get_images(full=True):
                 saw_scanned_pages = True
@@ -212,7 +250,11 @@ def extract_pdf_text(
                         full=True,
                         tessdata=tessdata,
                     )
-                    cleaned = clean_pdf_text(page.get_text("text", textpage=textpage), remove_end_matter=False)
+                    cleaned = clean_pdf_text(
+                        page.get_text("text", textpage=textpage),
+                        remove_end_matter=False,
+                        preserve_paragraphs=True,
+                    )
                     ocr_pages += 1
                 except Exception as error:
                     if is_missing_tesseract_error(error):
@@ -227,14 +269,14 @@ def extract_pdf_text(
 
             progress_callback(int(((index + 1) / total_pages) * 20))
 
-    text = " ".join(pages).strip()
+    text = "\n\n".join(pages).strip()
     if not text and saw_scanned_pages:
         raise RuntimeError(
             "This PDF appears to contain page images instead of selectable text. "
             "OCR did not find readable text."
         )
 
-    text = clean_pdf_text(text, remove_end_matter=True)
+    text = prepare_text_for_narration(text)
     if cache_file and text:
         save_text_cache(cache_file, pdf_path, text)
     if status_callback and ocr_pages:
@@ -244,30 +286,103 @@ def extract_pdf_text(
 
 
 def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[str]:
-    text = re.sub(r"\s+", " ", text).strip()
-    sentences = re.split(r"(?<=[.!?])\s+", text)
     chunks = []
     current = []
     current_length = 0
 
-    for sentence in sentences:
-        sentence = sentence.strip()
-        if not sentence:
-            continue
+    paragraphs = [paragraph.strip() for paragraph in re.split(r"\n{2,}", text) if paragraph.strip()]
 
+    for paragraph in paragraphs:
+        sentences = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", paragraph).strip())
+
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+
+            if len(sentence) > max_chars:
+                if current:
+                    chunks.append(" ".join(current))
+                    current = []
+                    current_length = 0
+
+                for start in range(0, len(sentence), max_chars):
+                    chunks.append(sentence[start : start + max_chars].strip())
+                continue
+
+            extra_space = 1 if current else 0
+            if current and current_length + extra_space + len(sentence) > max_chars:
+                chunks.append(" ".join(current))
+                current = [sentence]
+                current_length = len(sentence)
+            else:
+                current.append(sentence)
+                current_length += extra_space + len(sentence)
+
+        if current:
+            paragraph_chunk = " ".join(current)
+            if paragraph_chunk and not paragraph_chunk.endswith((".", "!", "?", ";", ":")):
+                paragraph_chunk += "."
+            chunks.append(paragraph_chunk)
+            current = []
+            current_length = 0
+
+    return chunks
+
+
+def make_narration_chunk(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+    text = text.replace("\u2022", ". ")
+    text = text.replace("\u2014", ", ")
+    text = text.replace("\u2013", ", ")
+    text = text.replace("\u2026", "...")
+    text = re.sub(r"[^\S\r\n]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+
+    if text[-1] not in ".!?":
+        text += "."
+
+    return text
+
+
+def prepare_audio_chunks(text: str) -> list[str]:
+    chunks = []
+
+    for chunk in chunk_text(text):
+        narration_chunk = make_narration_chunk(chunk)
+        if len(narration_chunk) >= MIN_NARRATION_CHARS:
+            chunks.append(narration_chunk)
+
+    return chunks
+
+
+def split_chunk_for_retry(text: str, max_chars: int = MAX_RETRY_CHARS) -> list[str]:
+    sentences = [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", text).strip())
+        if sentence.strip()
+    ]
+    pieces = []
+    current = []
+    current_length = 0
+
+    for sentence in sentences:
         if len(sentence) > max_chars:
             if current:
-                chunks.append(" ".join(current))
+                pieces.append(" ".join(current))
                 current = []
                 current_length = 0
 
             for start in range(0, len(sentence), max_chars):
-                chunks.append(sentence[start : start + max_chars].strip())
+                pieces.append(sentence[start : start + max_chars].strip())
             continue
 
         extra_space = 1 if current else 0
         if current and current_length + extra_space + len(sentence) > max_chars:
-            chunks.append(" ".join(current))
+            pieces.append(" ".join(current))
             current = [sentence]
             current_length = len(sentence)
         else:
@@ -275,9 +390,21 @@ def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[str]:
             current_length += extra_space + len(sentence)
 
     if current:
-        chunks.append(" ".join(current))
+        pieces.append(" ".join(current))
 
-    return chunks
+    return pieces or [text]
+
+
+def pitch_to_hz(value: int) -> str:
+    return f"{value:+d}Hz"
+
+
+def volume_to_percent(value: int) -> str:
+    return f"{value:+d}%"
+
+
+def rate_to_percent(value: int) -> str:
+    return f"{value:+d}%"
 
 
 def load_checkpoint(path: Path) -> dict:
@@ -337,7 +464,7 @@ class AudiobookApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("PDF Audiobook Creator")
-        self.root.geometry("680x520")
+        self.root.geometry("680x600")
         self.root.resizable(False, False)
 
         self.pdf_path: Path | None = None
@@ -374,7 +501,7 @@ class AudiobookApp:
         ).grid(row=0, column=1, padx=10, sticky="w")
 
         ttk.Label(settings, text="Speed").grid(row=1, column=0, sticky="w", pady=12)
-        self.speed_var = tk.IntVar(value=-5)
+        self.speed_var = tk.IntVar(value=-8)
         ttk.Scale(
             settings,
             from_=-30,
@@ -388,6 +515,38 @@ class AudiobookApp:
         self.speed_label = ttk.Label(settings, text="")
         self.speed_label.grid(row=1, column=2, padx=10, sticky="w")
         self.update_speed_label()
+
+        ttk.Label(settings, text="Pitch").grid(row=2, column=0, sticky="w", pady=12)
+        self.pitch_var = tk.IntVar(value=0)
+        ttk.Scale(
+            settings,
+            from_=-25,
+            to=25,
+            variable=self.pitch_var,
+            orient="horizontal",
+            length=260,
+            command=self.update_pitch_label,
+        ).grid(row=2, column=1, padx=10, sticky="w")
+
+        self.pitch_label = ttk.Label(settings, text="")
+        self.pitch_label.grid(row=2, column=2, padx=10, sticky="w")
+        self.update_pitch_label()
+
+        ttk.Label(settings, text="Volume").grid(row=3, column=0, sticky="w", pady=12)
+        self.volume_var = tk.IntVar(value=0)
+        ttk.Scale(
+            settings,
+            from_=-20,
+            to=20,
+            variable=self.volume_var,
+            orient="horizontal",
+            length=260,
+            command=self.update_volume_label,
+        ).grid(row=3, column=1, padx=10, sticky="w")
+
+        self.volume_label = ttk.Label(settings, text="")
+        self.volume_label.grid(row=3, column=2, padx=10, sticky="w")
+        self.update_volume_label()
 
         options = ttk.LabelFrame(self.root, text="Output", padding=15)
         options.pack(fill="x", padx=15, pady=8)
@@ -431,6 +590,32 @@ class AudiobookApp:
             text = "normal"
 
         self.speed_label.config(text=text)
+
+    def update_pitch_label(self, event=None) -> None:
+        value = int(float(self.pitch_var.get()))
+        self.pitch_var.set(value)
+
+        if value < 0:
+            text = f"{value} Hz lower"
+        elif value > 0:
+            text = f"+{value} Hz higher"
+        else:
+            text = "normal"
+
+        self.pitch_label.config(text=text)
+
+    def update_volume_label(self, event=None) -> None:
+        value = int(float(self.volume_var.get()))
+        self.volume_var.set(value)
+
+        if value < 0:
+            text = f"{value}% quieter"
+        elif value > 0:
+            text = f"+{value}% louder"
+        else:
+            text = "normal"
+
+        self.volume_label.config(text=text)
 
     def prepare_and_start(self) -> None:
         if not self.pdf_path:
@@ -478,21 +663,104 @@ class AudiobookApp:
     def show_success(self, text: str) -> None:
         self.safe_ui(lambda: messagebox.showinfo("Success", text))
 
-    async def generate_audio_chunk(self, text: str, voice: str, rate: str, output_file: Path) -> bool:
-        text = re.sub(r"\s+", " ", text).strip()
-        if len(text) < 10:
+    async def try_save_tts(
+        self,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        output_file: Path,
+    ) -> str | None:
+        try:
+            communicate = edge_tts.Communicate(
+                text=text,
+                voice=voice,
+                rate=rate,
+                pitch=pitch,
+                volume=volume,
+                receive_timeout=120,
+            )
+            await communicate.save(str(output_file))
+
+            if output_file.exists() and output_file.stat().st_size > MIN_AUDIO_SIZE:
+                return None
+
+            size = output_file.stat().st_size if output_file.exists() else 0
+            return f"Output was too small ({size} bytes)."
+        except Exception as error:
+            return str(error)
+
+    async def generate_audio_chunk(
+        self,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        output_file: Path,
+    ) -> bool:
+        text = make_narration_chunk(text)
+        if len(text) < MIN_NARRATION_CHARS:
             return False
 
-        for attempt in range(1, 6):
-            try:
-                communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-                await communicate.save(str(output_file))
+        last_error = ""
+        retry_waits = [2, 4, 8, 15, 30, 60, 90, 120]
+        for attempt, wait_seconds in enumerate(retry_waits, start=1):
+            last_error = await self.try_save_tts(text, voice, rate, pitch, volume, output_file)
+            if last_error is None:
+                return True
 
-                if output_file.exists() and output_file.stat().st_size > MIN_AUDIO_SIZE:
-                    return True
-            except Exception as error:
-                print(f"Chunk attempt {attempt} failed: {error}")
-                await asyncio.sleep(2)
+            print(f"Chunk attempt {attempt} failed: {last_error}")
+            self.set_status(f"Part failed, waiting {wait_seconds}s before retry {attempt + 1}...")
+            await asyncio.sleep(wait_seconds)
+
+        retry_pieces = split_chunk_for_retry(text)
+        if len(retry_pieces) <= 1:
+            return False
+
+        self.set_status(f"Retrying part in {len(retry_pieces)} smaller pieces...")
+        retry_files = []
+        retry_dir = output_file.parent / f"{output_file.stem}_retry"
+        retry_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for retry_index, retry_text in enumerate(retry_pieces, start=1):
+                retry_file = retry_dir / f"{output_file.stem}_{retry_index:02}.mp3"
+                retry_files.append(retry_file)
+                retry_text = make_narration_chunk(retry_text)
+
+                retry_error = ""
+                for attempt, wait_seconds in enumerate([2, 5, 10, 20, 40], start=1):
+                    retry_error = await self.try_save_tts(
+                        retry_text,
+                        voice,
+                        rate,
+                        pitch,
+                        volume,
+                        retry_file,
+                    )
+                    if retry_error is None:
+                        break
+
+                    print(
+                        f"Small retry {retry_index}/{len(retry_pieces)} "
+                        f"attempt {attempt} failed: {retry_error}"
+                    )
+                    await asyncio.sleep(wait_seconds)
+                else:
+                    print(f"Small retry failed: {retry_error or last_error}")
+                    return False
+
+            combine_mp3_files(retry_files, output_file)
+            return output_file.exists() and output_file.stat().st_size > MIN_AUDIO_SIZE
+        finally:
+            for retry_file in retry_files:
+                retry_file.unlink(missing_ok=True)
+            try:
+                retry_dir.rmdir()
+            except OSError:
+                pass
 
         return False
 
@@ -515,15 +783,33 @@ class AudiobookApp:
         if not text:
             raise RuntimeError("No readable text was found in this PDF.")
 
-        chunks = chunk_text(text)
+        chunks = prepare_audio_chunks(text)
         if not chunks:
             raise RuntimeError("No audiobook chunks could be prepared from this PDF.")
 
         voice = VOICES[self.voice_var.get()]
         speed = int(float(self.speed_var.get()))
-        rate = f"{speed:+d}%"
+        pitch_value = int(float(self.pitch_var.get()))
+        volume_value = int(float(self.volume_var.get()))
+        rate = rate_to_percent(speed)
+        pitch = pitch_to_hz(pitch_value)
+        volume = volume_to_percent(volume_value)
         checkpoint = load_checkpoint(checkpoint_file)
-        completed = set(checkpoint.get("completed_chunks", []))
+        current_settings = {
+            "voice": voice,
+            "rate": rate,
+            "pitch": pitch,
+            "volume": volume,
+            "text_extraction_version": TEXT_EXTRACTION_VERSION,
+        }
+        checkpoint_settings = {
+            "voice": checkpoint.get("voice"),
+            "rate": checkpoint.get("rate"),
+            "pitch": checkpoint.get("pitch", "+0Hz"),
+            "volume": checkpoint.get("volume", "+0%"),
+            "text_extraction_version": checkpoint.get("text_extraction_version"),
+        }
+        completed = set(checkpoint.get("completed_chunks", [])) if checkpoint_settings == current_settings else set()
         part_files = []
 
         self.set_status(f"Prepared {len(chunks)} audio parts.")
@@ -536,10 +822,16 @@ class AudiobookApp:
                 self.set_status(f"Using existing part {index}/{len(chunks)}...")
             else:
                 self.set_status(f"Recording part {index}/{len(chunks)}...")
-                ok = await self.generate_audio_chunk(chunk, voice, rate, part_file)
+                ok = await self.generate_audio_chunk(chunk, voice, rate, pitch, volume, part_file)
 
                 if not ok:
-                    raise RuntimeError(f"Audio generation failed at part {index}. You can run the script again to resume.")
+                    failed_text_file = parts_dir / f"failed_part_{index:04}.txt"
+                    failed_text_file.write_text(chunk, encoding="utf-8")
+                    raise RuntimeError(
+                        f"Audio generation failed at part {index}. "
+                        f"The text for that part was saved here:\n{failed_text_file}\n\n"
+                        "You can run the script again to resume."
+                    )
 
                 completed.add(index)
                 save_checkpoint(
@@ -547,13 +839,15 @@ class AudiobookApp:
                     {
                         "pdf": str(self.pdf_path),
                         "output": str(output_file),
-                        "voice": voice,
-                        "rate": rate,
+                        **current_settings,
                         "completed_chunks": sorted(completed),
                     },
                 )
 
                 await asyncio.sleep(PAUSE_BETWEEN_CHUNKS_SECONDS)
+                if index % COOLDOWN_EVERY_CHUNKS == 0 and index < len(chunks):
+                    self.set_status(f"Cooling down after part {index}/{len(chunks)}...")
+                    await asyncio.sleep(COOLDOWN_SECONDS)
 
             self.set_progress(20 + int((index / len(chunks)) * 65))
 
