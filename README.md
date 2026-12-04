@@ -1,214 +1,98 @@
-# PDF Audiobook Creator
+# Audiobook Studio
 
-A clean and reliable Python application that converts PDF files into high-quality audiobooks using Microsoft Edge Neural Text-to-Speech voices.
+A desktop application that turns PDF books and academic articles into chapter-based audiobooks. You review the chapters and the narration text before any audio is made, so you decide what is read aloud.
 
-Designed for long academic PDFs, scanned books, articles, and research papers — with automatic OCR support, resume capability, chunk management, and MP3 merging.
+Version 1.0.1 replaces the earlier single-file `Audiobook.py`. The previous version remains in the repository history.
 
 ---
 
 ## Features
 
-* High-quality neural voices using `edge-tts`
-* Automatic PDF text extraction
-* OCR support for scanned/image-based PDFs
-* Resume interrupted audiobook generation
-* Automatic chunking for long documents
-* MP3 merging with `ffmpeg`
-* Clean Tkinter desktop interface
-* Cached text extraction for faster reruns
-* Adjustable speech speed
-* Optional keeping of numbered MP3 parts
+* Chapter detection from PDF bookmarks, a printed table of contents, or headings
+* Review step: mark each chapter Read or Skip, rename it, edit chapter starts, and edit the narration text
+* Optional removal of author-year citations, numbered references, tables, figure captions, small-print footnotes and contents pages
+* Running headers, footers and page numbers are removed automatically
+* OCR for scanned pages with Tesseract
+* Two voice engines:
+  * Microsoft Edge neural voices (online, no API key)
+  * Qwen3-TTS (local, optional, large first-time download; a GPU is recommended)
+* Voice preview before a long conversion
+* Pause, stop and resume: completed speech pieces are saved, so an interrupted build continues where it stopped
+* One MP3 per chapter, optionally split into parts of a chosen length
+* Optional M4B file with chapter markers
+* A local listening page (`listen.html`) with chapter list, transcript, search, bookmarks and saved position
+* Transcripts, a playlist and an extraction report listing every passage that was removed
 
 ---
 
-# Preview
+## Requirements
 
-<img width="505" height="407" alt="image" src="https://github.com/user-attachments/assets/88187f15-7857-4bbd-ac82-e9cdb68bc54d" />
+* Python 3.10–3.13 (3.12 recommended) with Tkinter
+* Internet connection for the first launch and for Edge voices
+* Tesseract OCR, only for scanned PDFs: [Tesseract releases](https://github.com/tesseract-ocr/tesseract/releases). Select the language data you need during installation.
 
----
-
-## Technologies Used
-
-* Python 3.10+
-* Tkinter
-* PyMuPDF (`fitz`)
-* Microsoft Edge TTS (`edge-tts`)
-* Tesseract OCR
-* FFmpeg
+FFmpeg and the Python packages are installed automatically. No manual `pip install` is needed.
 
 ---
 
-## Installation
-
-### 1. Clone the repository
+## Running the application
 
 ```bash
 git clone https://github.com/zahramohamadiy1994/Audiobook-Maker
-cd pdf-audiobook-creator
+cd Audiobook-Maker
+python AudiobookStudio.py
 ```
+
+The first launch creates an `AudiobookRuntime` folder beside the script and installs PyMuPDF, edge-tts and FFmpeg there. Your other Python environments are not changed.
 
 ---
 
-### 2. Install Python dependencies
+## How it works
+
+1. Choose a PDF and an output folder.
+2. Select the text preparation options and click **Analyze**.
+3. Review the chapter list and the narration text. Fix chapter starts if needed.
+4. Choose a voice and click **Preview voice**.
+5. Click **Build / Resume**.
+6. Click **Listen** to open the listening page.
+
+PDF layout and OCR are never perfect. Check the extracted text and the extraction report before a long conversion. The program does not summarize or rewrite the text.
+
+---
+
+## Output
+
+For each book the output folder contains:
+
+* chapter MP3 files and matching transcript `.txt` files
+* `listen.html`, the listening page (keep it in the same folder as the MP3 files)
+* `playlist.m3u8`
+* an optional `.m4b` audiobook with chapter markers
+* `extraction_report.txt` and `excluded_sections.txt`
+
+---
+
+## Command-line options
 
 ```bash
-pip install edge-tts pymupdf
+python AudiobookStudio.py --analyze book.pdf --output Audiobooks   # extract and plan chapters without the interface
+python AudiobookStudio.py --no-bootstrap                           # use an already prepared Python environment
 ```
 
 ---
 
-### 3. Install FFmpeg (recommended)
+## Privacy
 
-FFmpeg is used to merge MP3 files properly.
-
-#### Windows
-
-Download from:
-
-* [FFmpeg Official Website](https://ffmpeg.org/download.html?utm_source=chatgpt.com)
-
-After installation, add FFmpeg to your system PATH.
-
-Verify installation:
-
-```bash
-ffmpeg -version
-```
+Edge voices send the narration text to Microsoft's online speech service. Qwen3-TTS runs on your own computer after installation.
 
 ---
 
-### 4. Install Tesseract OCR (required for scanned PDFs)
+## Changes in 1.0.1
 
-#### Windows
-
-Download from:
-
-* [Tesseract OCR GitHub Releases](https://github.com/tesseract-ocr/tesseract/releases?utm_source=chatgpt.com)
-
-During installation, make sure English language data is selected.
-
-Verify installation:
-
-```bash
-tesseract --version
-```
-
----
-
-## Running the Application
-
-```bash
-python Audiobook.py
-```
-
----
-
-## How It Works
-
-1. Select a PDF file
-2. Choose a voice
-3. Adjust speaking speed
-4. Select output location
-5. Generate audiobook
-
-The application automatically:
-
-* extracts text
-* detects scanned pages
-* runs OCR when needed
-* splits text into safe chunks
-* generates MP3 parts
-* resumes failed sessions
-* combines everything into a final audiobook
-
----
-
-## Supported Voices
-
-| Voice   | Description          |
-| ------- | -------------------- |
-| Jenny   | Natural US female    |
-| Aria    | Expressive US female |
-| Guy     | Warm US male         |
-| Steffan | Calm US male         |
-| Sonia   | British female       |
-| Ryan    | British male         |
-
----
-
-## Project Structure
-
-Audiobook-Maker/
-│
-├── Audiobook.py                  # Main GUI Application script
-├── test.py                       # Test script for isolated feature trials
-├── README.md                     # Project documentation
-│
-├── audiobook_parts/              # Temporary directory for chunk processing
-│   ├── part_0001.mp3
-│   ├── part_0002.mp3
-│   ├── audiobook_checkpoint.json # Save-state for resume support
-│   └── extracted_text_cache.json # Cached text to avoid re-running OCR
-│
-└── final_audiobook.mp3           # Seamlessly merged final output
-
-
-## Resume Support
-
-If generation stops due to:
-
-* internet issues
-* API failures
-* power loss
-* crashes
-
-the application resumes automatically from the last completed chunk.
-
-No progress is lost.
-
----
-
-## OCR Support
-
-The app automatically detects scanned PDFs and switches to OCR mode using Tesseract.
-
-Useful for:
-
-* scanned books
-* old documents
-* image-based articles
-* archival material
-
----
-
-## Performance Notes
-
-* Large PDFs may take time depending on OCR usage
-* Neural voice generation requires internet access
-* FFmpeg is strongly recommended for reliable MP3 merging
-
----
-
-## Example Use Cases
-
-* Academic paper narration
-* Listening to research articles
-* Converting books into audiobooks
-* Accessibility workflows
-* Long-form document review
-* Language learning
-
----
-
-## Future Improvements
-
-* Chapter detection
-* EPUB support
-* Pause/resume UI controls
-* Multiple language OCR
-* Voice preview
-* Subtitle generation
-* Batch PDF processing
+* Fixed contents-page detection that could remove body text after a table of contents
+* The build recreates a missing extraction report instead of stopping
+* Listening page: 0.75× speed is restored correctly, and position saving continues after an audio error
+* Closing the app during a build waits for FFmpeg or pip to stop
 
 ---
 
